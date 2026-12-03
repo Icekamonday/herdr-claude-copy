@@ -353,6 +353,29 @@ class Picking(unittest.TestCase):
             book = self.copy.pages(path)
         self.assertEqual(pairs(book), [('fix the bug', 'Fixed.')])
 
+    def test_a_session_that_another_one_started_opens_on_its_message(self):
+        """Claude Code marks the message of another session as a record of its
+        own. Later messages of other sessions open no page of their own."""
+        sent = ('Another Claude session sent a message:\n'
+                '<cross-session-message from="uds:/run/peer.sock" from-name="lead">\n'
+                'fix the build\n</cross-session-message>')
+        later = [claude('m1', text('Fixed.')),
+                 user('<system-reminder>The session is named build.</system-reminder>',
+                      isMeta=True),
+                 user(sent, isMeta=True, origin={'kind': 'peer', 'body': 'and the tests'}),
+                 claude('m2', text('Fixed again.')),
+                 user('thanks'),
+                 user(sent, isMeta=True, origin={'kind': 'peer', 'body': 'and the docs'}),
+                 claude('m3', text('Done.'))]
+        for origin, prompt in (({'kind': 'peer', 'body': 'fix the build'}, 'fix the build'),
+                               ({'kind': 'peer'},
+                                'Another Claude session sent a message:\n\nfix the build')):
+            with self.subTest(prompt), tempfile.TemporaryDirectory() as room:
+                path = os.path.join(room, 'session.jsonl')
+                write_transcript(path, [user(sent, isMeta=True, origin=origin), *later])
+                book = self.copy.pages(path)
+            self.assertEqual(pairs(book), [(prompt, 'Fixed again.'), ('thanks', 'Done.')])
+
     def test_a_turn_that_the_tail_cuts_keeps_its_answer(self):
         """One turn can write more than the tail, so its answer cannot wait for
         its prompt."""

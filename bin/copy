@@ -214,6 +214,20 @@ def _output(content):
     return isinstance(content, str) and content.lstrip().startswith(OUTPUTS)
 
 
+def _opened(record, content, turn):
+    """The prompt of the turn that a user record opens, or None."""
+    origin = record.get('origin')
+    if isinstance(origin, dict) and origin.get('kind') == 'peer':
+        if turn is not None:
+            return None
+        body = origin.get('body')
+        return body if isinstance(body, str) and body else _prompt(content)
+    if record.get('isMeta') or record.get('isCompactSummary') \
+            or _tool_result(content) or _output(content):
+        return None
+    return _prompt(content)
+
+
 def answers(path):
     """The answers of a session, oldest first, each with the prompt it follows.
 
@@ -224,7 +238,11 @@ def answers(path):
 
     Each user record opens a turn, unless it is a tool result, the output of
     a command, or a record that Claude Code adds itself. A local command also
-    opens a turn, but Claude writes nothing in it.
+    opens a turn, but Claude writes nothing in it. Claude Code marks a
+    message from another Claude session as a record of its own. Yet that
+    message is the only prompt of a session that another session starts.
+    If no turn is open, such a message opens one, with its body for
+    prompt. Otherwise it opens no page of its own.
 
     Only the tail of the transcript is read, and its start can cut a turn.
     The messages of that turn that the tail holds stay, under CUT, since one
@@ -247,9 +265,9 @@ def answers(path):
         message = record.get('message') or {}
         content = message.get('content')
         if record.get('type') == 'user':
-            if not record.get('isMeta') and not record.get('isCompactSummary') \
-                    and not _tool_result(content) and not _output(content):
-                turn = {'prompt': _prompt(content), 'id': None, 'messages': []}
+            prompt = _opened(record, content, turn)
+            if prompt is not None:
+                turn = {'prompt': prompt, 'id': None, 'messages': []}
                 found.append(turn)
         elif record.get('type') == 'assistant' and turn is not None \
                 and isinstance(content, list):
