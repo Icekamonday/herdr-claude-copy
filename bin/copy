@@ -7,6 +7,10 @@ that indent and a break inside each long line. The transcript holds each
 answer as Claude wrote it, so the picker reads the answers there and copies
 the markdown of a block, or the content of a code block, as written.
 
+A plan that Claude puts under review shows in a pane of Claude Code, and the
+answer beside it says only that the plan is there. So the plan has a page of
+its own among the answers.
+
 The script never types /copy into Claude. A /copy makes Claude send a
 recap a few minutes later, and on a cold cache that recap writes the whole
 context to the cache again.
@@ -72,6 +76,7 @@ OUTPUTS = ('<bash-stdout>', '<bash-stderr>', '<local-command-stdout>',
            '<local-command-stderr>')
 
 CUT = '(the prompt of this turn is too far back in the transcript)'
+UNPLACED = '(the turn that wrote this plan is not in what the picker read)'
 SHOWN_FOR = 1       # the seconds that the popup keeps a line that no toast shows
 GUTTER = 7          # the row number, the bar of the cursor, and a space each
 # the rule between two messages of a turn. Claude almost never writes a line
@@ -121,8 +126,8 @@ HELP = (
     (('shell',), 'copy its code to run in a shell: no ! at all'),
     (('run',), 'put its shell code in a free shell of the tab, as a run of steps'),
     (('paste',), 'put its code in a free shell of the tab, as {shell} copies it'),
-    (('answer',), 'copy the whole answer as written, and quit'),
-    (('previous', 'next'), 'previous or next answer'),
+    (('answer',), 'copy the whole answer, or the whole plan, as written, and quit'),
+    (('previous', 'next'), 'previous or next page: an answer, or the plan of the session'),
     (('every',), 'every message of the turn, or its last one alone'),
     (('page-down', 'page-up'), 'scroll half a page'),
     (('help',), 'this help'),
@@ -136,10 +141,10 @@ HELP = (
     (('run',), 'Enter in that shell starts the run, a step per block.'),
     ((), 'Each step keeps its output in a directory of its own.'),
     (('paste',), 'Enter in that shell runs the code as you would type it.'),
-    (('all', 'claude'), 'Every shell command of the answer, in the prompt box of Claude.'),
-    (('all', 'shell'), 'Every block of code of the answer, for a shell.'),
+    (('all', 'claude'), 'Every shell command of the page, in the prompt box of Claude.'),
+    (('all', 'shell'), 'Every block of code of the page, for a shell.'),
     ((), '{mark} after {all} takes a block out of either.'),
-    (('all', 'code'), 'The prose of the answer alone.'),
+    (('all', 'code'), 'The prose of the page alone.'),
     ((), ''),
     ((), 'Any key closes this help.'),
 )
@@ -228,8 +233,38 @@ def _opened(record, content, turn):
     return _prompt(content)
 
 
-def answers(path):
-    """The answers of a session, oldest first, each with the prompt it follows.
+def _planned(record, content, drafts):
+    """The plan that a record puts under review: the session that its file
+    names, or None in plan mode, and its text, '' if the transcript does not
+    give it. A record that touches no plan gives None.
+
+    Plan mode carries the plan in its call. Otherwise Claude writes the plan
+    in a file, and only the result of the tool says that the write went
+    through. The result of an edit can hold the file as it was. Without it,
+    the edit applies to the last text of that file, from drafts.
+    """
+    if record.get('type') == 'assistant':
+        calls = [block.get('input') for block in content or ()
+                 if isinstance(block, dict) and block.get('name') == 'ExitPlanMode']
+        return next(((None, call['plan']) for call in calls if isinstance(call, dict)
+                     and isinstance(call.get('plan'), str)), None)
+    result = record.get('toolUseResult')
+    draft = isinstance(result, dict) and sessions.DRAFT.search(str(result.get('filePath')))
+    if not draft:
+        return None
+    owner = draft.group(1)
+    if isinstance(result.get('content'), str):
+        return owner, result['content']
+    old, new, held = (result.get(key) for key in ('oldString', 'newString', 'originalFile'))
+    held = held if isinstance(held, str) else drafts.get(owner, '')
+    if not (isinstance(old, str) and isinstance(new, str) and old and old in held):
+        return owner, ''
+    return owner, held.replace(old, new, -1 if result.get('replaceAll') else 1)
+
+
+def answers(path, own):
+    """The answers of a session, oldest first, each with the prompt it follows,
+    and the plan of the session, or None.
 
     An answer holds the messages of Claude in a turn, in their order. The
     picker shows the last one, as Claude's own /copy takes it. A turn that
@@ -248,10 +283,21 @@ def answers(path):
     The messages of that turn that the tail holds stay, under CUT, since one
     turn can write more than the tail holds. The first of them can lose its
     beginning.
+
+    The plan names the turn that last wrote it. Claude can have written no
+    message in that turn yet, so a turn with no message stays in the list.
+
+    A fork holds the records of the session that it leaves, and shows the plan
+    of that session until it writes a plan file of its own. After that, a
+    write to the plan of another session moves nothing. A plan of plan mode
+    does not count, since a fork cannot tell whose call it was. The own flag
+    says that the session has a plan file, since the write of that file can be
+    out of the tail.
     """
+    sid, drafts = os.path.basename(path)[:-len('.jsonl')], {}
     read, cut = sessions.tail(path, sessions.FIND_WINDOW)
     lines = read.split(b'\n')
-    found, turn = [], None
+    found, turn, plan = [], None, None
     if cut:
         lines, turn = lines[1:], {'prompt': CUT, 'id': None, 'messages': []}
         found.append(turn)
@@ -264,6 +310,13 @@ def answers(path):
             continue
         message = record.get('message') or {}
         content = message.get('content')
+        put_up = _planned(record, content, drafts)
+        if put_up:
+            owner, text = put_up
+            if owner:
+                drafts[owner] = text
+            if turn is not None and (owner in (None, sid) or not (own or sid in drafts)):
+                plan = {'turn': turn, 'text': text, 'filed': owner is not None}
         if record.get('type') == 'user':
             prompt = _opened(record, content, turn)
             if prompt is not None:
@@ -280,9 +333,9 @@ def answers(path):
                 turn['id'] = message.get('id')
                 turn['messages'].append([])
             turn['messages'][-1].extend(texts)
-    return [{'prompt': answer['prompt'],
-             'messages': ['\n\n'.join(texts) for texts in answer['messages']]}
-            for answer in found if answer['messages']]
+    for answer in found:
+        answer['messages'] = ['\n\n'.join(texts) for texts in answer['messages']]
+    return found, plan
 
 
 def _dedent(line, width):
@@ -290,7 +343,7 @@ def _dedent(line, width):
 
 
 def blocks(text):
-    """The blocks of an answer in their order: each fenced block of code, and
+    """The blocks of a page in their order: each fenced block of code, and
     the markdown around them, cut at its blank lines and at its headings.
 
     A list keeps the blank lines between its items and stays one block. The
@@ -350,8 +403,9 @@ def blocks(text):
     return found
 
 
-def paged(prompt, messages):
-    """The page of a turn: its last message and its blocks.
+def paged(prompt, messages, kind='answer', source=''):
+    """The page of a turn: its last message and its blocks. The page of a plan
+    takes the plan for its only message.
 
     Under 'every', the same turn shows all its messages. Both are built at
     once, so the w key reads nothing. Each message is cut into blocks on its
@@ -362,15 +416,36 @@ def paged(prompt, messages):
     every = [dict(block, message=n) for n, text in enumerate(messages)
              for block in blocks(text)]
     last = len(messages) - 1
-    page = {'prompt': prompt, 'text': messages[-1], 'messages': len(messages),
+    page = {'kind': kind, 'source': source, 'prompt': prompt,
+            'text': messages[-1], 'messages': len(messages),
             'blocks': [block for block in every if block['message'] == last]}
     page['every'] = dict(page, text='\n\n'.join(messages), blocks=every)
     return page
 
 
 def pages(path):
-    """What the picker pages through: the page of each answer."""
-    return [paged(answer['prompt'], answer['messages']) for answer in answers(path)]
+    """What the picker pages through: the page of each answer, and the page of
+    the plan right after the answer of the turn that last wrote it.
+
+    The picker opens on the last page. So it opens on a plan until Claude
+    writes a message in a later turn, whatever starts that turn.
+
+    The file gives the text of the plan before the transcript does, since the
+    user or a command can change it and leave no trace in the transcript.
+    """
+    text, source = sessions.plan(path).rstrip(), ''
+    book, (turns, plan) = [], answers(path, bool(text))
+    if text and not plan:
+        book.append(paged(UNPLACED, [text], 'plan'))
+    elif plan and not (text and plan['filed']):
+        text = plan['text'].rstrip()
+        source = 'from the transcript' if plan['filed'] else ''
+    for turn in turns:
+        if turn['messages']:
+            book.append(paged(turn['prompt'], turn['messages']))
+        if text and plan and turn is plan['turn']:
+            book.append(paged(turn['prompt'], [text], 'plan', source))
+    return book
 
 
 def shown(book, state):
@@ -380,12 +455,15 @@ def shown(book, state):
 
 
 def start(book, page, every=False):
-    """An answer as it opens: the cursor on its first block of code, if any."""
+    """A page as it opens: the cursor on the first block of code of an answer,
+    if any, and at the top of a plan, which is read before it is copied."""
     state = {'page': page, 'every': every, 'cursor': 0, 'marked': frozenset(),
              'top': 0, 'follow': True, 'help': False, 'said': ''}
-    found = shown(book, state)['blocks']
+    found = shown(book, state)
+    if found['kind'] == 'plan':
+        return state
     return dict(state, cursor=next(
-        (i for i, block in enumerate(found) if block['kind'] == 'code'), 0))
+        (i for i, block in enumerate(found['blocks']) if block['kind'] == 'code'), 0))
 
 
 def opened(book):
@@ -520,7 +598,8 @@ def step(state, key, book, height=20, keys=LETTERS):
         return (state if page == state['page']
                 else start(book, page, state['every'])), None
     if action == 'every':
-        return toggled(state, book), None
+        return (state if book[state['page']]['kind'] == 'plan'
+                else toggled(state, book)), None
     if action in SCROLLS:
         top = max(0, state['top'] + SCROLLS[action] * max(1, height // 2))
         return dict(state, top=top, follow=False), None
@@ -544,14 +623,14 @@ def step(state, key, book, height=20, keys=LETTERS):
 def selection(state, page):
     """The text to copy, and what it is called.
 
-    If every block of an answer of several is marked, the copy is the answer
-    as written. If the selection holds blocks of code only, the copy is their
-    content, ready to run. If it also holds prose, the copy is an extract of
-    the answer, and each block keeps its markdown, fences included.
+    If every block of a page of several is marked, the copy is the answer or
+    the plan as written. If the selection holds blocks of code only, the copy
+    is their content, ready to run. If it also holds prose, the copy is an
+    extract of the page, and each block keeps its markdown, fences included.
     """
     found = page['blocks']
     if len(found) > 1 and len(state['marked']) == len(found):
-        return page['text'], 'the whole answer'
+        return page['text'], f"the whole {page['kind']}"
     picked = [found[i] for i in sorted(state['marked'])] or [found[state['cursor']]]
     if all(block['kind'] == 'code' for block in picked):
         text = '\n'.join(block['text'] for block in picked)
@@ -569,7 +648,7 @@ class Refused(Exception):
 
 
 def commands(state, page):
-    """The blocks of code in the selection, in the order of the answer."""
+    """The blocks of code in the selection, in the order of the page."""
     found = page['blocks']
     picked = sorted(state['marked']) or [state['cursor']]
     return [found[i] for i in picked if found[i]['kind'] == 'code']
@@ -742,7 +821,7 @@ def panel(block, number, width):
 
 
 def layout(page, width):
-    """The rows of an answer at that width, each tagged with its block.
+    """The rows of a page at that width, each tagged with its block.
 
     A rule between two messages belongs to no block, so the cursor and the
     marks pass over it.
@@ -767,7 +846,7 @@ def layout(page, width):
 
 
 def asked(prompt, width, most):
-    """The rows of the prompt that the answer follows, on a ground of its own,
+    """The rows of the prompt that the page follows, on a ground of its own,
     at most `most` of them."""
     rows = []
     for n, line in enumerate(prompt.split('\n')):
@@ -840,10 +919,13 @@ def put(screen, row, column, text, attr=0):
 
 
 def heading(book, state, keys=LETTERS):
-    """The top line: which answer is on screen, and which of its messages.
+    """The top line: which page is on screen, and which messages of an answer.
     It names the mode, since w changes the blocks of the same answer."""
-    count = book[state['page']]['messages']
-    line = f" answer {state['page'] + 1}/{len(book)} · ← →"
+    page = book[state['page']]
+    count = page['messages']
+    line = f" {page['kind']} {state['page'] + 1}/{len(book)} · ← →"
+    if page['kind'] == 'plan':
+        return line + (f" · {page['source']}" if page['source'] else '')
     if state['every']:
         return line + f" · every message ({count}), {keys['every']} for the last"
     if count > 1:
@@ -852,7 +934,7 @@ def heading(book, state, keys=LETTERS):
 
 
 def draw(screen, state, book, prompt, rows, look, keys, trouble):
-    """The answer under its prompt, or the help when it is asked for.
+    """The page under its prompt, or the help when it is asked for.
 
     The help keeps the fault of a keys file in sight after the first key has
     cleared it from the bottom line.
@@ -898,8 +980,9 @@ def draw(screen, state, book, prompt, rows, look, keys, trouble):
             column += len(text)
         if mine and not row['code']:
             put(screen, y, column, ' ' * (width - column), look['text-cursor'])
-    found = shown(book, state)['blocks']
-    status = 'whole answer · ' if len(state['marked']) == len(found) > 1 else \
+    page = shown(book, state)
+    status = f"whole {page['kind']} · " \
+        if len(state['marked']) == len(page['blocks']) > 1 else \
         f"{len(state['marked'])} marked · " if state['marked'] else ''
     if state['said']:
         put(screen, height - 1, 1, state['said'], look['warn'])
@@ -1077,7 +1160,7 @@ def main():
         return refuse('no answer of Claude in this tab yet')
 
     # if no terminal reads the output, there is no picker, and the blocks of
-    # the last answer go to the pipe instead
+    # the last page go to the pipe instead
     if not sys.stdout.isatty():
         for block in book[-1]['blocks']:
             kind = (block['lang'] or 'code') if block['kind'] == 'code' else block['kind']

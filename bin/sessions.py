@@ -23,7 +23,10 @@ NAME_WINDOW = 65536           # Claude Code writes the name again at each turn
 # one turn can write megabytes after the name, or after the prompt of the turn
 FIND_WINDOW = 4 << 20
 PAYLOAD_MOST = 65536          # a payload holds about 2 KB
+PLAN_MOST = 1 << 20           # a plan holds a few KB
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+# the file of the plan that a session puts under review, and the session it names
+DRAFT = re.compile(rf'(?:^|/)({UUID.pattern})-drafts/plan-for-review\.md$')
 PROJECT = re.compile(r'[A-Za-z0-9-]+')    # what project() leaves of a cwd
 NAMED = ('custom-title', 'agent-name')    # the records of a name that the user gave
 GUESSED = 'ai-title'                      # the record of the name that Claude Code gave
@@ -179,6 +182,13 @@ def sources():
     return found
 
 
+def _inside(top, path):
+    """The real path of a file, or None if it is not under top once its links
+    are followed."""
+    top, real = os.path.realpath(top), os.path.realpath(path)
+    return real if os.path.commonpath([top, real]) == top else None
+
+
 def _under(root, folder, sid, strays):
     """The transcript of a session in a project directory of a root, or None.
 
@@ -193,11 +203,31 @@ def _under(root, folder, sid, strays):
     path = os.path.join(root, folder, f'{sid}.jsonl')
     if not os.path.isfile(path):
         return None
-    top, real = os.path.realpath(root), os.path.realpath(path)
-    if os.path.commonpath([top, real]) != top:
+    real = _inside(root, path)
+    if not real:
         strays.append((path, root))
-        return None
     return real
+
+
+def plan(transcript):
+    """The plan that a session put under review, as its file holds it, or ''.
+
+    Claude Code keeps the plans beside the projects, in a directory that the
+    session id names. The path that a transcript records is never opened,
+    since a container can write the transcripts of its source. For the same
+    reason, a link that leads out of the plans directory is refused.
+    """
+    for root, _ in sources():
+        if not _inside(root, transcript):
+            continue
+        home = os.path.join(os.path.dirname(root.rstrip('/')), 'plans')
+        sid = os.path.basename(transcript)[:-len('.jsonl')]
+        path = _inside(home, os.path.join(home, f'{sid}-drafts', 'plan-for-review.md'))
+        if not path or not os.path.isfile(path):
+            return ''
+        read, more = tail(path, PLAN_MOST)
+        return '' if more else read.decode('utf-8', 'replace')
+    return ''
 
 
 def _payloads(places, strays):
