@@ -40,6 +40,8 @@ The picker says what it did in a Herdr toast, which shows only with `delivery = 
 
 Press `prefix+y` in a tab that runs Claude Code. The picker opens on the last answer, with the cursor on its first code block. As with `/copy`, an answer is the last message that Claude writes in a turn, without the words that it writes between two tools. Press `w` to see every message of the turn, with a dashed rule between two messages, and `w` again to see the last one alone. The rule is never copied: `A` copies the messages as Claude wrote them.
 
+When Claude puts a plan under review, Claude Code can show it in a side pane, and the answer then says only that the plan is there. The picker gives the plan a page of its own, right after the answer of the turn that last wrote it. So the picker opens on the plan until Claude answers in a later turn, and `p` goes back to the plan after that. The top line reads `plan` in place of `answer`, and `A` copies the whole plan. The picker reads the plan in `plans/<session id>-drafts/plan-for-review.md`, beside the `projects` directory. If the picker doesn't find that file, it takes the plan from the transcript, and the top line says so. A plan of plan mode gets the same page, with the text that Claude submitted: the picker doesn't read its file.
+
 | Key | Action |
 |---|---|
 | `j` `k` or `↓` `↑`, `Tab` `Shift+Tab` | next or previous block, or block of code |
@@ -50,8 +52,8 @@ Press `prefix+y` in a tab that runs Claude Code. The picker opens on the last an
 | `$` | copy their code for a shell, with no `!` |
 | `*` | put their shell code in a free shell of the tab, as a run of one step per block |
 | `v` | put their code in a free shell of the tab, as `$` copies it |
-| `A` | copy the whole answer as written, and quit |
-| `p` `n` or `←` `→` | previous or next answer |
+| `A` | copy the whole answer, or the whole plan, as written, and quit |
+| `p` `n` or `←` `→` | previous or next page: an answer, or the plan of the session |
 | `w` | every message of the turn, or its last one alone |
 | `Ctrl+D` `Ctrl+U` | scroll half a page |
 | `?`, `q` `Esc` | every key, quit |
@@ -146,7 +148,7 @@ The picker reads the transcripts under `~/.claude/projects`, or `$CLAUDE_CONFIG_
 ~/containers/app/.claude/projects
 ```
 
-Each line adds to the host directory, and never replaces it. The optional second word names a directory where a status line hook saves the payload of each session, as `<session id>.raw.json`.
+Each line adds to the host directory, and never replaces it. The picker reads the plans of such a session in the `plans` directory beside its projects directory. The optional second word names a directory where a status line hook saves the payload of each session, as `<session id>.raw.json`.
 
 ## Security
 
@@ -155,7 +157,7 @@ Each line adds to the host directory, and never replaces it. The optional second
 - The `v` key puts the code in bash, zsh or fish and sends no Enter, without the control characters. When you press Enter, the shell runs the code with your rights, so read it first. If bracketed paste is off in that shell, each line runs as it arrives.
 - The wake that the waiter types into Claude's prompt box holds the name of the run, the status of each step and the directory of the run. It never holds what a step wrote, since Claude reads the prompt box as your words. Claude reads what a step wrote in `summary` and the other files of the run, as the output of a tool.
 - `script` follows a link planted at the path of its log. If your agent can write the runs directory, it can plant one and make the shell write over another of your files. The waiter writes `tty.txt`, `summary` and `wake.log` only as new files, and never through a link. If your agent can write the directory above, it can also hold the lock of a wake and keep Claude from hearing of its runs. Check that the sandbox of your agent can't write `~/.local/state/herdr-claude-copy`.
-- Herdr doesn't review or sandbox plugins. This one reads your Claude Code transcripts and drives panes through the Herdr socket: read `bin/` before you install it.
+- Herdr doesn't review or sandbox plugins. This one reads your Claude Code transcripts and plans, and drives panes through the Herdr socket: read `bin/` before you install it.
 
 ## Development
 

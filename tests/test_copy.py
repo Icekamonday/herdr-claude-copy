@@ -66,7 +66,7 @@ def run(**extra):
 
     The interpreter of the suite runs it, so that each Python of the CI tests
     itself, and a pipe stands for the terminal: the picker then prints the
-    blocks of the last answer instead of opening.
+    blocks of the last page instead of opening.
     """
     env = dict(os.environ, **dict({'HERDR_PANE_ID': 'w1:p2'}, **extra))
     return subprocess.run([sys.executable, os.path.join(BIN, 'copy')],
@@ -104,6 +104,35 @@ def claude(message_id, block, **extra):
 
 def text(words):
     return {'type': 'text', 'text': words}
+
+
+def ended(result, said='ok'):
+    """The record of a tool that ended: what Claude reads, and the result that
+    Claude Code keeps beside it."""
+    return user([{'type': 'tool_result', 'tool_use_id': 't', 'content': said}],
+                toolUseResult=result)
+
+
+def wrote(content, sid=None):
+    """The result of the tool that wrote the plan of a session in its file."""
+    return ended({'type': 'create', 'filePath': draft(sid or ONE),
+                  'content': content, 'originalFile': None})
+
+
+def edited(old, new, held=None, every=False):
+    """The result of the tool that edited the plan of ONE."""
+    return ended({'filePath': draft(ONE), 'oldString': old, 'newString': new,
+                  'originalFile': held, 'replaceAll': every})
+
+
+def submitted(plan):
+    """The call that puts a plan under review in plan mode."""
+    return claude('m', {'type': 'tool_use', 'id': 't', 'name': 'ExitPlanMode',
+                        'input': {'plan': plan}})
+
+
+def draft(sid):
+    return f'/home/user/.claude/plans/{sid}-drafts/plan-for-review.md'
 
 
 def pairs(book):
@@ -425,6 +454,166 @@ class Picking(unittest.TestCase):
         page = self.copy.shown(book, state)
         self.assertEqual(page['text'], 'Looking.\n\nBetween.\n\nFound\n\nit.')
         self.assertEqual([block['message'] for block in page['blocks']], [0, 1, 2, 2])
+
+    def session(self, *records, plan=None):
+        """The pages of the session ONE, whose plan file holds that text."""
+        room = tempfile.mkdtemp(prefix='herdr-plan-')
+        self.addCleanup(shutil.rmtree, room)
+        patch = unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': room})
+        patch.start()
+        self.addCleanup(patch.stop)
+        path = os.path.join(room, 'projects', '-w-app', f'{ONE}.jsonl')
+        self.file = os.path.join(room, 'plans', f'{ONE}-drafts', 'plan-for-review.md')
+        for name in (path, self.file):
+            os.makedirs(os.path.dirname(name))
+        write_transcript(path, records)
+        if plan is not None:
+            pathlib.Path(self.file).write_text(plan)
+        self.path = path
+        return self.copy.pages(path)
+
+    def kinds(self, book):
+        return [(page['kind'], page['text']) for page in book]
+
+    def test_the_picker_opens_on_the_plan_that_the_last_turn_wrote(self):
+        """The cursor waits at its top, w changes nothing, and A copies it whole."""
+        plan = '# Plan\n\nFirst:\n\n```sh\nmake\n```\n'
+        book = self.session(user('hello'), claude('m1', text('Hello.')),
+                            user('plan it'), wrote(plan), claude('m2', text('It is there.')),
+                            plan=plan)
+        self.assertEqual(self.kinds(book), [('answer', 'Hello.'), ('answer', 'It is there.'),
+                                            ('plan', plan.rstrip())])
+        state = self.copy.opened(book)
+        self.assertEqual((state['page'], state['cursor'], book[2]['prompt']), (2, 0, 'plan it'))
+        self.assertEqual(self.copy.heading(book, state), ' plan 3/3 · ← →')
+        self.assertEqual(self.press(book, 'w')[0], state)
+        state, done = self.press(book, 'A')
+        self.assertEqual((done, self.copy.selection(state, book[2])),
+                         ('copy', (plan.rstrip(), 'the whole plan')))
+        self.assertEqual(self.copy.prepared('shell', self.press(book, 'a')[0], book[2]),
+                         ('make', 'the sh block for a shell'))
+
+    def test_a_plan_shows_before_claude_writes_a_message_in_its_turn(self):
+        book = self.session(user('plan it'), wrote('# Plan'), plan='# Plan')
+        self.assertEqual(self.kinds(book), [('plan', '# Plan')])
+
+    def test_a_turn_after_the_plan_comes_after_it(self):
+        """A comment of the plan pane is a prompt that a plugin sends."""
+        for prompt, extra in (('Start the plan', {}),
+                              ('On the plan: why?', {'origin': {'kind': 'plugin'}})):
+            with self.subTest(prompt):
+                book = self.session(user('plan it'), wrote('# Plan'),
+                                    claude('m1', text('It is there.')),
+                                    user(prompt, **extra), claude('m2', text('Done.')),
+                                    plan='# Plan')
+                self.assertEqual(self.kinds(book), [
+                    ('answer', 'It is there.'), ('plan', '# Plan'), ('answer', 'Done.')])
+                self.assertEqual(self.press(book, 'p')[0]['page'], 1)
+
+    def test_a_revised_plan_comes_last_again_with_the_text_of_its_file(self):
+        """The user can change the file too, and no record says so."""
+        book = self.session(user('plan it'), wrote('# Plan\n\none'),
+                            claude('m1', text('It is there.')),
+                            user('two, not one'), edited('one', 'two'),
+                            claude('m2', text('Changed.')), plan='# Plan\n\ntwo, and three')
+        self.assertEqual(self.kinds(book), [
+            ('answer', 'It is there.'), ('answer', 'Changed.'),
+            ('plan', '# Plan\n\ntwo, and three')])
+
+    def test_an_edit_that_failed_leaves_the_plan_in_its_turn(self):
+        failed = ended('Error: no match', said='no match')
+        book = self.session(user('plan it'), wrote('# Plan'), claude('m1', text('There.')),
+                            user('change it'), failed, claude('m2', text('It failed.')),
+                            plan='# Plan')
+        self.assertEqual([kind for kind, _ in self.kinds(book)], ['answer', 'plan', 'answer'])
+
+    def test_without_its_file_the_plan_comes_from_the_transcript(self):
+        """An edit applies to the file that its result holds, else to the last
+        text of that file. An edit that applies to neither leaves no plan to
+        show."""
+        for records, plan in (
+                ([wrote('a b b')], 'a b b'),
+                ([wrote('a b b'), edited('b', 'c')], 'a c b'),
+                ([wrote('a b b'), edited('b', 'c', every=True)], 'a c c'),
+                ([wrote('a b b'), edited('z', 'c', held='x z')], 'x c'),
+                ([edited('z', 'c', held='x z')], 'x c'),
+                ([edited('b', 'c')], None)):
+            with self.subTest(plan):
+                book = self.session(user('plan it'), *records, claude('m1', text('There.')))
+                self.assertEqual(self.kinds(book)[1:], [('plan', plan)] if plan else [])
+                if plan:
+                    self.assertEqual(self.copy.heading(book, self.copy.opened(book)),
+                                     ' plan 2/2 · ← → · from the transcript')
+
+    def test_a_plan_file_that_links_out_of_the_plans_is_not_read(self):
+        records = [user('plan it'), claude('m1', text('There.'))]
+        self.session(*records)
+        secret = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'secret')
+        pathlib.Path(secret).write_text('secret')
+        os.symlink(secret, self.file)
+        self.assertEqual(self.kinds(self.copy.pages(self.path)), [('answer', 'There.')])
+
+    def test_a_plan_whose_turn_is_not_in_the_tail_comes_first(self):
+        kept = [user('go on'), claude('m2', text('Done.'))]
+        records = [user('plan it'), wrote('# Plan'), claude('m1', text('x' * 400)), *kept]
+        self.session(*records, plan='# Plan')
+        with unittest.mock.patch.object(self.copy.sessions, 'FIND_WINDOW', window(kept)):
+            book = self.copy.pages(self.path)
+        self.assertEqual(self.kinds(book), [('plan', '# Plan'), ('answer', 'Done.')])
+        self.assertEqual(book[0]['prompt'], self.copy.UNPLACED)
+
+    def test_the_file_of_another_session_is_not_the_plan(self):
+        """A fork keeps the records of the session it leaves, and not its file."""
+        book = self.session(user('plan it'), wrote('# Plan', sid=TWO),
+                            claude('m1', text('There.')))
+        self.assertEqual(book[1]['source'], 'from the transcript')
+        book = self.session(user('write it'), user([], toolUseResult={
+            'filePath': '/w/app/plan-for-review.md', 'content': 'notes'}),
+                            claude('m1', text('Written.')))
+        self.assertEqual(self.kinds(book), [('answer', 'Written.')])
+
+    def test_the_plan_of_another_session_does_not_move_the_plan(self):
+        """Even when the tail no longer holds the write of the plan."""
+        other = [user('write theirs'), wrote('# Theirs', sid=TWO), claude('m2', text('Done.'))]
+        long = 'x' * 400
+        records = [user('plan it'), wrote('# Plan'), claude('m1', text(long)), *other]
+        for plan, source in (('# Plan', ''), (None, 'from the transcript')):
+            with self.subTest(source):
+                book = self.session(*records, plan=plan)
+                self.assertEqual(self.kinds(book), [
+                    ('answer', long), ('plan', '# Plan'), ('answer', 'Done.')])
+                self.assertEqual((book[1]['prompt'], book[1]['source']), ('plan it', source))
+        self.session(*records, plan='# Plan')
+        with unittest.mock.patch.object(self.copy.sessions, 'FIND_WINDOW', window(other)):
+            book = self.copy.pages(self.path)
+        self.assertEqual([(page['kind'], page['prompt']) for page in book], [
+            ('plan', self.copy.UNPLACED), ('answer', 'write theirs')])
+
+    def test_an_edit_applies_to_its_own_draft_and_to_no_other_plan(self):
+        book = self.session(user('plan it'), wrote('# Draft\n\nstep one'),
+                            wrote('# Theirs\n\nstep one', sid=TWO), submitted('# Mode\n\nstep one'),
+                            edited('step one', 'step 1'))
+        self.assertEqual(self.kinds(book), [('plan', '# Draft\n\nstep 1')])
+
+    def test_the_plan_of_a_session_in_a_container_is_beside_its_projects(self):
+        """The host has a plan file of the same session, which must not answer."""
+        self.session(user('plan it'), wrote('# Written'), claude('m1', text('There.')),
+                     plan='# In the container')
+        container, theirs = os.environ['CLAUDE_CONFIG_DIR'], self.path
+        self.session(plan='# On the host')
+        config = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'config')
+        with unittest.mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': config}):
+            sources = self.copy.sessions.sources_file()
+            os.makedirs(os.path.dirname(sources))
+            pathlib.Path(sources).write_text(f'{container}/projects/\n')
+            book = self.copy.pages(theirs)
+        self.assertEqual((book[1]['text'], book[1]['source']), ('# In the container', ''))
+
+    def test_the_plan_of_plan_mode_is_the_one_of_its_last_call(self):
+        book = self.session(user('plan it'), claude('m1', text('Reading.')), submitted('# One'),
+                            user('no, two'), submitted('# Two'))
+        self.assertEqual(self.kinds(book), [('answer', 'Reading.'), ('plan', '# Two')])
+        self.assertEqual((book[1]['prompt'], book[1]['source']), ('no, two', ''))
 
     def test_a_rule_parts_two_messages_and_a_turn_of_one_has_none(self):
         """The rule is drawn and never copied: the whole turn copies as written."""
